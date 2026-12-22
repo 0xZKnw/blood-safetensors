@@ -1,0 +1,11 @@
+{
+  "metadata": {
+    "total_size": 48
+  },
+  "weight_map": {
+    "a.weight": "model-00001-of-00002.safetensors",
+    "shared.embed": "model-00001-of-00002.safetensors",
+    "b.weight": "model-00002-of-00002.safetensors",
+    "b.matrix": "model-00002-of-00002.safetensors"
+  }
+}
