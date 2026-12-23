@@ -3,7 +3,9 @@
 //! The loader validates the complete header and tensor layout before exposing
 //! any tensor data. `File` owns a private copy of the file bytes, so all
 //! returned slices and decoded arrays are safe to keep after the input buffer
-//! is changed or dropped.
+//! is changed or dropped. `Reader` validates the same invariants through one
+//! open regular-file descriptor and serves bounded payload chunks without
+//! retaining the tensor data in host memory.
 
 namespace safetensors
 
@@ -353,20 +355,12 @@ fn parse_metadata(node: std.json.DocNode, mut metadata: Vec<Meta>) fails { Error
     }
 }
 
-fn parse_owned(move data: Vec<u8>) -> File fails { Error } {
-    if data.len() < 8 {
-        fail Error { message: "file too short: missing 8-byte header length" }
-    }
-    let header_len = read_u64_le(data, 0)
-    if header_len > MAX_HEADER_BYTES {
-        fail Error { message: "header length exceeds the 100 MB safety limit" }
-    }
-    let available = data.len() - 8
-    if header_len > available {
-        fail Error { message: "header length exceeds the file size" }
-    }
-    let header_end = 8 + header_len
-    let header = data[8..header_end]
+struct Header {
+    tensors: Vec<Tensor>,
+    metadata: Vec<Meta>,
+}
+
+priv fn parse_header(header: [u8], data_len: u64) -> Header fails { Error } {
     // Safetensors requires the JSON object to begin at byte 0 of the header;
     // only trailing padding (normally spaces) may follow the closing brace.
     if header.len() == 0 {
@@ -384,7 +378,6 @@ fn parse_owned(move data: Vec<u8>) -> File fails { Error } {
     if !root.is_object() {
         fail Error { message: "header root must be a JSON object" }
     }
-    let data_len = data.len() - header_end
     let tensors: Vec<Tensor> = []
     let metadata: Vec<Meta> = []
     let seen_metadata = false
@@ -449,6 +442,13 @@ fn parse_owned(move data: Vec<u8>) -> File fails { Error } {
         fail Error { message: "tensor data offsets do not cover the data section" }
     }
 
+    Header {
+        tensors,
+        metadata,
+    }
+}
+
+fn validate_bool_slice(data: [u8], header_end: u64, tensors: Vec<Tensor>) -> () fails { Error } {
     for t in tensors {
         if t.dtype == DType.Bool {
             let from = header_end + t.start
@@ -460,12 +460,29 @@ fn parse_owned(move data: Vec<u8>) -> File fails { Error } {
             }
         }
     }
+}
 
+fn parse_owned(move data: Vec<u8>) -> File fails { Error } {
+    if data.len() < 8 {
+        fail Error { message: "file too short: missing 8-byte header length" }
+    }
+    let header_len = read_u64_le(data, 0)
+    if header_len > MAX_HEADER_BYTES {
+        fail Error { message: "header length exceeds the 100 MB safety limit" }
+    }
+    let available = data.len() - 8
+    if header_len > available {
+        fail Error { message: "header length exceeds the file size" }
+    }
+    let header_end = 8 + header_len
+    let header = data[8..header_end]
+    let parsed = parse_header(header, data.len() - header_end)?
+    validate_bool_slice(data, header_end, parsed.tensors)?
     File {
         data,
         data_start: header_end,
-        tensors,
-        metadata,
+        tensors: parsed.tensors,
+        metadata: parsed.metadata,
     }
 }
 
@@ -500,13 +517,13 @@ pub fn File.contains(f: File, name: str) -> bool {
     find_index(f, name) is .Some(_)
 }
 
-fn find_index(f: File, name: str) -> Option<u64> {
-    loop (lo: u64 = 0, hi: u64 = f.tensors.len()) {
+priv fn find_tensor(tensors: Vec<Tensor>, name: str) -> Option<u64> {
+    loop (lo: u64 = 0, hi: u64 = tensors.len()) {
         if lo >= hi {
             break .None
         }
         let mid = lo + (hi - lo) / 2
-        let t = f.tensors[mid]
+        let t = tensors[mid]
         match t.name.cmp(name) {
             .Less => continue(mid + 1, hi),
             .Greater => continue(lo, mid),
@@ -515,11 +532,19 @@ fn find_index(f: File, name: str) -> Option<u64> {
     }
 }
 
-fn require_index(f: File, name: str) -> u64 fails { Error } {
-    match find_index(f, name) {
+fn find_index(f: File, name: str) -> Option<u64> {
+    find_tensor(f.tensors, name)
+}
+
+priv fn require_tensor_index(tensors: Vec<Tensor>, name: str) -> u64 fails { Error } {
+    match find_tensor(tensors, name) {
         .Some(i) => i,
         .None => fail Error { message: unknown_message(name) },
     }
+}
+
+fn require_index(f: File, name: str) -> u64 fails { Error } {
+    require_tensor_index(f.tensors, name)?
 }
 
 /// Tensor dtype.
@@ -825,6 +850,291 @@ pub fn parse_file(path: str, max_bytes: u64) -> File needs { std.sys.Fs } fails 
         std.sys.IoError { .. } => fail Error { message: "cannot read file, or it is not a regular file, or it exceeds max_bytes" },
     }
     parse_owned(std.bytes.Bytes.into_vec(move bytes))?
+}
+
+// ---------------------------------------------------------------------------
+// Bounded streaming file reader
+// ---------------------------------------------------------------------------
+
+/// Default and maximum number of payload bytes returned by one `Reader.chunk`.
+pub const READ_CHUNK_BYTES: u64 = 1 << 20
+
+/// An open Safetensors file whose payload stays on disk.
+///
+/// `Reader.open` validates the complete header, tensor layout and metadata,
+/// plus every BOOL payload byte, through one open regular-file descriptor. It
+/// never reads or retains the full data section in host memory. Tensor bytes
+/// are fetched in bounded chunks from that same descriptor (`Reader.chunk`).
+///
+/// The handle owns a linear OS descriptor and must be released with
+/// `Reader.close(move r)` (using `std.sys.Fs`).
+pub linear struct Reader {
+    fd: std.os.Fd,
+    file_size: u64,
+    data_start: u64,
+    tensors: Vec<Tensor>,
+    metadata: Vec<Meta>,
+    buf: std.bytes.Bytes,
+}
+
+struct PreparedReader {
+    file_size: u64,
+    data_start: u64,
+    tensors: Vec<Tensor>,
+    metadata: Vec<Meta>,
+}
+
+priv fn read_error_message() -> str {
+    "cannot read file, or it is not a regular file, or it exceeds max_bytes"
+}
+
+priv fn read_exact_into(fd: std.os.Fd, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
+    let got = 0u64
+    while got < len {
+        let n = try {
+            std.sys.Fs.read_at(fd, at + got, len - got, mut dst)?
+        } catch {
+            std.sys.IoError { .. } => fail Error { message: "cannot read tensor data: file is truncated or unreadable" },
+        }
+        if n == 0 {
+            fail Error { message: "cannot read tensor data: file is truncated or unreadable" }
+        }
+        got += n
+    }
+}
+
+priv fn validate_bool_stream(fd: std.os.Fd, data_start: u64, tensors: Vec<Tensor>) needs { std.sys.Fs } fails { Error } {
+    let has_bool = false
+    for t in tensors {
+        if t.dtype == DType.Bool {
+            has_bool = true
+        }
+    }
+    if !has_bool {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    for t in tensors {
+        if t.dtype == DType.Bool {
+            let len = t.end - t.start
+            let at = 0u64
+            while at < len {
+                let n = std.num.min(READ_CHUNK_BYTES, len - at)
+                buf.clear()
+                read_exact_into(fd, data_start + t.start + at, n, mut buf)?
+                for b in buf.view_of() {
+                    if b > 1 {
+                        fail Error { message: "BOOL tensor contains a byte other than 0 or 1" }
+                    }
+                }
+                at += n
+            }
+        }
+    }
+}
+
+priv fn prepare_reader(fd: std.os.Fd, max_bytes: u64) -> PreparedReader needs { std.sys.Fs } fails { Error } {
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: read_error_message() },
+    }
+    if st.kind != std.sys.FileKind.File || st.len > max_bytes {
+        fail Error { message: read_error_message() }
+    }
+    let file_size = st.len
+    if file_size < 8 {
+        fail Error { message: "file too short: missing 8-byte header length" }
+    }
+    let prefix: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 0, 8)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read file: header prefix is truncated or unreadable" },
+    }
+    if prefix.len() != 8 {
+        fail Error { message: "cannot read file: header prefix is truncated or unreadable" }
+    }
+    let header_len = read_u64_le(prefix, 0)
+    if header_len > MAX_HEADER_BYTES {
+        fail Error { message: "header length exceeds the 100 MB safety limit" }
+    }
+    let available = file_size - 8
+    if header_len > available {
+        fail Error { message: "header length exceeds the file size" }
+    }
+    if header_len == 0 {
+        fail Error { message: "header is empty; expected a JSON object starting with '{'" }
+    }
+    let header_end = 8 + header_len
+    let header: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, 8, header_len)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: "cannot read file: header is truncated or unreadable" },
+    }
+    if header.len() != header_len {
+        fail Error { message: "cannot read file: header is truncated or unreadable" }
+    }
+    let parsed = parse_header(header, file_size - header_end)?
+    validate_bool_stream(fd, header_end, parsed.tensors)?
+    PreparedReader {
+        file_size,
+        data_start: header_end,
+        tensors: parsed.tensors,
+        metadata: parsed.metadata,
+    }
+}
+
+/// Open and fully validate `path` without loading its tensor payload.
+///
+/// Opens a single descriptor with `OpenHow.ReadNonBlock`, requires `Fs.stat_fd`
+/// to report a regular file whose size is at most `max_bytes` (`max_bytes` must
+/// be at least 8), validates the complete header, tensor layout and metadata
+/// exactly like `parse_file`, and streams BOOL payload ranges through a reusable
+/// bounded buffer to verify every byte is 0 or 1. No tensor payload remains in
+/// memory after this returns; subsequent `Reader.chunk` calls read from the
+/// same open descriptor.
+pub fn Reader.open(path: str, max_bytes: u64) -> Reader needs { std.sys.Fs } fails { Error } {
+    if max_bytes < 8 {
+        fail Error { message: "max_bytes must be at least 8" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: read_error_message() },
+    }
+    let prepared = try {
+        prepare_reader(fd, max_bytes)?
+    } catch {
+        Error { message } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message }
+        },
+    }
+    Reader {
+        fd,
+        file_size: prepared.file_size,
+        data_start: prepared.data_start,
+        tensors: prepared.tensors,
+        metadata: prepared.metadata,
+        buf: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES),
+    }
+}
+
+/// Close the reader's file descriptor (close errors are ignored, matching
+/// `close_quiet` cleanup semantics).
+pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
+    let Reader { fd, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Number of tensors (excluding `__metadata__`).
+pub fn Reader.len(r: Reader) -> u64 {
+    r.tensors.len()
+}
+
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.tensors.is_empty()
+}
+
+/// Tensor names in lexicographic order.
+pub fn Reader.names(r: Reader) -> Vec<str> {
+    let out = Vec.with_capacity(r.tensors.len())
+    for t in r.tensors {
+        out.push(t.name.clone())
+    }
+    out
+}
+
+pub fn Reader.contains(r: Reader, name: str) -> bool {
+    find_tensor(r.tensors, name).is_some()
+}
+
+/// Complete file size validated at open time.
+pub fn Reader.file_size(r: Reader) -> u64 {
+    r.file_size
+}
+
+/// Tensor dtype.
+pub fn Reader.dtype(r: Reader, name: str) -> DType fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    r.tensors[i].dtype
+}
+
+/// Tensor shape; `[]` for a scalar.
+pub fn Reader.shape(r: Reader, name: str) -> Vec<u64> fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    let t = r.tensors[i]
+    let out = Vec.with_capacity(t.shape.len())
+    for d in t.shape {
+        out.push(d)
+    }
+    out
+}
+
+/// Number of elements (the product of the shape dimensions).
+pub fn Reader.numel(r: Reader, name: str) -> u64 fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    r.tensors[i].numel
+}
+
+/// Byte length of the tensor payload.
+pub fn Reader.byte_len(r: Reader, name: str) -> u64 fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    let t = r.tensors[i]
+    t.end - t.start
+}
+
+/// Tensor byte offsets relative to the start of the data section.
+pub fn Reader.offsets(r: Reader, name: str) -> (u64, u64) fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    let t = r.tensors[i]
+    (t.start, t.end)
+}
+
+/// Look up a `__metadata__` string. Keys are unique; the empty key is allowed.
+pub fn Reader.metadata(r: Reader, key: str) -> Option<str> {
+    for m in r.metadata {
+        if m.key == key {
+            return .Some(m.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Reader.metadata_len(r: Reader) -> u64 {
+    r.metadata.len()
+}
+
+/// Metadata keys in lexicographic order.
+pub fn Reader.metadata_keys(r: Reader) -> Vec<str> {
+    let out = Vec.with_capacity(r.metadata.len())
+    for m in r.metadata {
+        out.push(m.key.clone())
+    }
+    out
+}
+
+/// Read the next bounded chunk of `name` starting at tensor-relative `offset`.
+///
+/// Returns at most `READ_CHUNK_BYTES` bytes, or an empty slice when
+/// `offset == byte_len(name)`. The slice borrows the reader's reusable chunk
+/// buffer and is valid only until the next `Reader.chunk` call. `offset` past
+/// the tensor end, unknown names, and short/truncated reads fail with `Error`.
+pub fn Reader.chunk(mut r: Reader, name: str, offset: u64) -> [u8] needs { std.sys.Fs } fails { Error } {
+    let i = require_tensor_index(r.tensors, name)?
+    let start = r.tensors[i].start
+    let end = r.tensors[i].end
+    let len = end - start
+    if offset > len {
+        fail Error { message: "chunk offset exceeds the tensor byte length" }
+    }
+    let n = std.num.min(READ_CHUNK_BYTES, len - offset)
+    r.buf.clear()
+    if n == 0 {
+        return r.buf.view_of()
+    }
+    read_exact_into(r.fd, r.data_start + start + offset, n, mut r.buf)?
+    r.buf.view_of()
 }
 
 // ---------------------------------------------------------------------------

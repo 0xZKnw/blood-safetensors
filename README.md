@@ -3,6 +3,9 @@
 A small, safe Safetensors reader for Blood 0.0.19. It parses and validates
 untrusted `.safetensors` bytes using Blood's `std.json` DOM and file I/O, owns
 its file bytes, and exposes little-endian typed accessors plus raw tensor data.
+For large checkpoints, `safetensors.Reader` validates the same header/tensor
+layout through a single regular-file descriptor and streams bounded payload
+chunks instead of holding the full tensor payload in host memory.
 
 The repository is a Blood workspace whose only member is the `safetensors`
 library package (`namespace safetensors`). It has no third-party dependencies.
@@ -48,6 +51,23 @@ provide { std.sys.Host } {
 }
 ```
 
+For a large file where the tensor payload should stay out of host memory,
+open a validated streaming `Reader` and copy bounded chunks:
+
+```blood
+provide { std.sys.Host } {
+    let reader = safetensors.Reader.open("model.safetensors", 2_200_000_000)?
+    defer safetensors.Reader.close(move reader)
+    let at = 0u64
+    let total = reader.byte_len("embed.weight")?
+    while at < total {
+        let chunk = reader.chunk("embed.weight", at)? // <= READ_CHUNK_BYTES
+        // copy `chunk` at offset `at` (for example into a GPU buffer)
+        at += chunk.len()
+    }
+}
+```
+
 ## Public API
 
 ### Required entry points
@@ -87,6 +107,41 @@ provide { std.sys.Host } {
 `BF16`, `U32`, `I32`, `F32`, `F64`, `U64`, `I64`, `F8E4M3`, `F8E5M2`,
 `F8E8M0`. Methods: `name() -> str` (canonical Safetensors spelling),
 `size() -> u64`, `DType.parse(name) -> DType fails { Error }`.
+
+### `Reader` (streaming, bounded memory)
+
+`Reader` is a linear handle over one open regular-file descriptor. It validates
+the complete header, tensor layout, metadata, and BOOL payload constraints
+before returning, then serves tensor bytes in bounded chunks without loading or
+retaining the data section in host memory. It has no typed decoders or
+whole-tensor `raw` accessor; use `chunk` and copy into the destination.
+
+- `safetensors.READ_CHUNK_BYTES = 1 MiB` — fixed maximum chunk size and size of
+  each reader's reusable chunk buffer.
+- `safetensors.Reader.open(path: str, max_bytes: u64) -> Reader needs { std.sys.Fs } fails { Error }`
+  opens `path` once with `OpenHow.ReadNonBlock`, requires `Fs.stat_fd` to report
+  a regular file (`FileKind.File`) whose size is at most `max_bytes` (`max_bytes`
+  must be at least 8), reads the 8-byte length prefix and complete header, and
+  runs the same checks as `parse`/`parse_file`. BOOL payload ranges are scanned
+  through a reusable bounded buffer so every byte is validated as 0 or 1 before
+  `open` succeeds. No tensor payload is retained by the reader.
+- `Reader.close(move r: Reader) needs { std.sys.Fs }` consumes the linear handle
+  and closes its descriptor with `close_quiet` semantics (close errors ignored).
+- Inspection mirrors `File` on validated header metadata without touching the
+  payload: `len`, `is_empty`, `names`, `contains`, `file_size`, `dtype`, `shape`,
+  `numel`, `byte_len`, `offsets`, `metadata`, `metadata_len`, `metadata_keys`.
+  Names are sorted lexicographically; metadata keys are sorted; `offsets` are
+  relative to the start of the data section.
+- `Reader.chunk(mut r: Reader, name: str, offset: u64) -> [u8] needs { std.sys.Fs } fails { Error }`
+  reads at most `min(READ_CHUNK_BYTES, byte_len(name) - offset)` bytes of `name`
+  starting at tensor-relative `offset` with `Fs.read_at` on the reader's open
+  descriptor. `offset == byte_len(name)` returns an empty slice (valid for
+  zero-length tensors); `offset > byte_len(name)` and unknown names fail.
+  Short/truncated reads (for example if the file is truncated after `open`) fail
+  with `Error`. The returned slice borrows the reader's reusable chunk buffer
+  and is valid only until the next `Reader.chunk` call; it cannot outlive the
+  reader. The reader never allocates per chunk and never reads beyond the
+  validated tensor range.
 
 ### Sharded models (`model.safetensors.index.json`)
 
@@ -143,6 +198,13 @@ For every file, `parse`/`parse_file` checks before returning:
 11. `__metadata__`, if present once, is an object whose values are all strings,
     with no duplicate keys; `__metadata__` is excluded from tensors.
 
+`Reader.open` enforces the same constraints 1–11 before returning. Header and
+layout checks share the same parsing code as `parse`/`parse_file`; BOOL payload
+bytes (check 10) are validated by streaming only BOOL tensor ranges through the
+reusable chunk buffer, so the payload is never held in host memory. File open,
+stat, header-read, and payload-read failures all surface as `safetensors.Error`,
+and a file that shrinks after `open` fails on the affected `Reader.chunk` call.
+
 `Index.parse` checks UTF-8 JSON structure, rejects duplicate/unknown root
 fields, requires `weight_map` values to be strings and safe relative paths,
 rejects duplicate tensor names, validates `metadata` if present, and checks
@@ -154,10 +216,14 @@ not equal the sum of loaded tensor payload bytes.
 
 ## Limitations
 
-- **In-memory only.** `parse` copies the input, `parse_file` reads the whole
-  file, and `Model.load` keeps every shard in memory. There is no `mmap`,
-  streaming, or lazy shard loading; use `max_bytes` / `max_total_bytes`
-  budgets to bound memory.
+- **`File` and sharded `Model` are in-memory.** `parse` copies the input,
+  `parse_file` reads the whole file, and `Model.load` keeps every shard in
+  memory. There is no `mmap` or lazy shard loading; use `max_bytes` /
+  `max_total_bytes` budgets to bound memory. For single-file checkpoints that
+  do not fit in host memory, `safetensors.Reader` streams validated bounded
+  chunks from one regular-file descriptor and never stores the payload
+  (it still reads the complete header, capped at `MAX_HEADER_BYTES`, and scans
+  BOOL payload ranges once to validate them).
 - **Limits are constants.** `MAX_HEADER_BYTES = 100_000_000` and
   `MAX_INDEX_BYTES = 64_000_000`. There is no custom-limit variant of `parse`.
 - **Byte-sized dtypes only.** `F4`, `F6_E2M3`, and `F6_E3M2` are rejected.
@@ -188,7 +254,11 @@ not equal the sum of loaded tensor payload bytes.
   directory or OS-level confinement if concurrent mutation is in scope.
 - **No concurrency or mmap APIs.** `File`, `Index`, and `Model` are ordinary
   owned values; views returned by `raw` are tied to the owning value by the
-  language's borrow checker.
+  language's borrow checker. `Reader` is a linear value that must be closed,
+  and slices from `Reader.chunk` borrow its reusable buffer only until the next
+  `chunk` call. `Reader` uses positional reads on one open descriptor, not
+  `mmap`, and assumes the file contents are not concurrently mutated; a
+  concurrent truncation is reported as an `Error` on the affected `chunk`.
 
 ## Tests and fixtures
 
@@ -208,12 +278,15 @@ The Makefile uses `$(HOME)/.blood/bin/blood` by default; override it with
 and test state under `.blood/` is git-ignored and can be removed with
 `make clean`.
 
-The suite has 18 tests covering the reference fixture (19 tensors across F32,
+The suite has 24 tests covering the reference fixture (19 tensors across F32,
 F64, F16, BF16, integer, BOOL, FP8 and zero-element shapes plus Unicode and
 escaped keys/metadata), owned-input behavior, `parse_file` bounds and regular
-file checks, exact offset boundaries, and malformed headers/tensors/offsets/
-metadata/indexes and shard mappings. Release tests are the same suite run with
-`blood test --release`.
+file checks, exact offset boundaries, malformed headers/tensors/offsets/
+metadata/indexes and shard mappings, and the streaming `Reader` (fixture byte
+equivalence, multi-chunk reads beyond `READ_CHUNK_BYTES`, empty headers and
+aliased zero-length offsets, malformed/truncated/oversized/non-regular files,
+streamed BOOL validation, chunk-offset bounds, and truncation after open).
+Release tests are the same suite run with `blood test --release`.
 
 `scripts/gen_fixtures.py` is an independent Python standard-library generator
 (writing the format by hand with `struct` and `json`, not a Safetensors
