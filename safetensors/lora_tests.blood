@@ -1,0 +1,150 @@
+namespace safetensors.tests
+
+fn lora_ab_header(a_key: str, b_key: str, r: u64, in_f: u64, out_f: u64, meta: str) -> Vec<u8> {
+    let a_bytes = r * in_f * 2
+    let b_bytes = out_f * r * 2
+    let hdr = "{"
+    if meta.len() > 0 {
+        hdr.push("\"__metadata__\":")
+        hdr.push(meta)
+        hdr.push(",")
+    }
+    hdr.push("\"")
+    hdr.push(a_key)
+    hdr.push("\":{\"dtype\":\"BF16\",\"shape\":[")
+    hdr.push_u64(r)
+    hdr.push(",")
+    hdr.push_u64(in_f)
+    hdr.push("],\"data_offsets\":[0,")
+    hdr.push_u64(a_bytes)
+    hdr.push("]},\"")
+    hdr.push(b_key)
+    hdr.push("\":{\"dtype\":\"BF16\",\"shape\":[")
+    hdr.push_u64(out_f)
+    hdr.push(",")
+    hdr.push_u64(r)
+    hdr.push("],\"data_offsets\":[")
+    hdr.push_u64(a_bytes)
+    hdr.push(",")
+    hdr.push_u64(a_bytes + b_bytes)
+    hdr.push("]}}")
+    let payload: Vec<u8> = Vec.filled(a_bytes + b_bytes, 0)
+    build_file(hdr, payload)
+}
+
+test "LoRA key normalizers handle ComfyUI, fal.ai PEFT, and Diffusers layouts" {
+    assert safetensors.normalize_lora_target("base_model.model.blocks.0.attn.wq") == "diffusion_model.blocks.0.attn.wq"
+    assert safetensors.normalize_lora_target("diffusion_model.blocks.0.attn.wq") == "diffusion_model.blocks.0.attn.wq"
+    assert safetensors.normalize_lora_target("model.diffusion_model.blocks.0.attn.wq") == "diffusion_model.blocks.0.attn.wq"
+    assert safetensors.normalize_lora_target("transformer.blocks.0.attn.wq") == "diffusion_model.blocks.0.attn.wq"
+
+    assert safetensors.normalize_krea2_lora_target("diffusion_model.blocks.0.attn.wq") == "diffusion_model.blocks.0.attn.wq"
+    assert safetensors.normalize_krea2_lora_target("base_model.model.blocks.27.attn.wo") == "diffusion_model.blocks.27.attn.wo"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.attn.to_q") == "diffusion_model.blocks.9.attn.wq"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.attn.to_k") == "diffusion_model.blocks.9.attn.wk"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.attn.to_v") == "diffusion_model.blocks.9.attn.wv"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.attn.to_gate") == "diffusion_model.blocks.9.attn.gate"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.attn.to_out.0") == "diffusion_model.blocks.9.attn.wo"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.ff.gate") == "diffusion_model.blocks.9.mlp.gate"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.ff.up") == "diffusion_model.blocks.9.mlp.up"
+    assert safetensors.normalize_krea2_lora_target("transformer.transformer_blocks.9.ff.down") == "diffusion_model.blocks.9.mlp.down"
+    assert safetensors.normalize_krea2_lora_target("transformer.img_in") == "diffusion_model.first"
+    assert safetensors.normalize_krea2_lora_target("transformer.final_layer.linear") == "diffusion_model.last.linear"
+    assert safetensors.normalize_krea2_lora_target("transformer.time_embed.linear_1") == "diffusion_model.tmlp.0"
+    assert safetensors.normalize_krea2_lora_target("transformer.time_embed.linear_2") == "diffusion_model.tmlp.2"
+    assert safetensors.normalize_krea2_lora_target("transformer.time_mod_proj") == "diffusion_model.tproj.1"
+    assert safetensors.normalize_krea2_lora_target("transformer.txt_in.linear_1") == "diffusion_model.txtmlp.1"
+    assert safetensors.normalize_krea2_lora_target("transformer.txt_in.linear_2") == "diffusion_model.txtmlp.3"
+    assert safetensors.normalize_krea2_lora_target("transformer.text_fusion.projector") == "diffusion_model.txtfusion.projector"
+    assert safetensors.normalize_krea2_lora_target("transformer.text_fusion.layerwise_blocks.1.attn.to_out.0") == "diffusion_model.txtfusion.layerwise_blocks.1.attn.wo"
+    assert safetensors.normalize_krea2_lora_target("transformer.text_fusion.refiner_blocks.0.ff.up") == "diffusion_model.txtfusion.refiner_blocks.0.mlp.up"
+
+    assert safetensors.is_known_krea2_lora_target("diffusion_model.blocks.0.attn.wq")
+    assert safetensors.is_known_krea2_lora_target("diffusion_model.blocks.27.mlp.down")
+    assert safetensors.is_known_krea2_lora_target("diffusion_model.txtfusion.layerwise_blocks.1.attn.gate")
+    assert safetensors.is_known_krea2_lora_target("diffusion_model.txtfusion.refiner_blocks.0.mlp.gate")
+    assert safetensors.is_known_krea2_lora_target("diffusion_model.first")
+    assert !safetensors.is_known_krea2_lora_target("diffusion_model.blocks.28.attn.wq")
+    assert !safetensors.is_known_krea2_lora_target("diffusion_model.blocks.00.attn.wq")
+    assert !safetensors.is_known_krea2_lora_target("diffusion_model.txtfusion.layerwise_blocks.2.attn.wq")
+    assert !safetensors.is_known_krea2_lora_target("diffusion_model.unknown")
+}
+
+test "LoraAdapter loads all three Krea 2 layouts and reads alpha" {
+    // 1. Diffusers format with metadata alpha.
+    let d1 = lora_ab_header(
+        "transformer.transformer_blocks.0.attn.to_q.lora_A.weight",
+        "transformer.transformer_blocks.0.attn.to_q.lora_B.weight",
+        4, 8, 6, "{\"ss_network_alpha\":\"2.0\"}",
+    )
+    let f1 = safetensors.parse(d1)?
+    let a1 = safetensors.LoraAdapter.from_krea2_file(f1)?
+    assert a1.len() == 1 && !a1.is_empty()
+    assert a1.contains("diffusion_model.blocks.0.attn.wq")
+    assert a1.targets()[0] == "diffusion_model.blocks.0.attn.wq"
+    let p1 = a1.get("diffusion_model.blocks.0.attn.wq") ?? fail safetensors.Error { message: "missing" }
+    assert p1.rank == 4 && p1.in_features == 8 && p1.out_features == 6
+    assert p1.alpha == 2.0 && p1.scale(0.5) == 0.25
+
+    // 2. fal.ai / PEFT format with default alpha == rank.
+    let d2 = lora_ab_header(
+        "base_model.model.blocks.3.mlp.gate.lora_A.weight",
+        "base_model.model.blocks.3.mlp.gate.lora_B.weight",
+        8, 16, 32, "",
+    )
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("fal.safetensors", d2)?
+        let mf = safetensors.MappedFile.open("fal.safetensors", d2.len())?
+        defer safetensors.MappedFile.close(move mf)
+        let a2 = safetensors.LoraAdapter.from_krea2_mapped(mf)?
+        assert a2.len() == 1
+        let p2 = a2.pair_at(0)?
+        assert p2.target == "diffusion_model.blocks.3.mlp.gate"
+        assert p2.alpha == 8.0 && p2.scale(1.0) == 1.0
+    }
+
+    // 3. Per-tensor scalar alpha overrides metadata.
+    let hdr = "{\"__metadata__\":{\"lora_alpha\":\"9.0\"},\"diffusion_model.first.lora_down.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]},\"diffusion_model.first.lora_up.weight\":{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[16,32]},\"diffusion_model.first.alpha\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[32,36]}}"
+    let pay2: Vec<u8> = Vec.filled(32, 0)
+    pay2.push_u32_le(std.f32.to_bits(1.0))
+    let f3 = safetensors.parse(build_file(hdr, pay2))?
+    let a3 = safetensors.LoraAdapter.from_krea2_file(f3)?
+    let p3 = a3.pair_at(0)?
+    assert p3.target == "diffusion_model.first" && p3.alpha == 1.0 && p3.scale(1.0) == 0.5
+}
+
+test "LoraAdapter rejects orphans, collisions, mismatches, and unknown Krea 2 targets" {
+    // Missing B matrix.
+    let orphan = build_file(
+        "{\"diffusion_model.first.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}",
+        Vec.filled(16, 0u8),
+    )
+    let fo = safetensors.parse(orphan)?
+    let bad1 = try { let _ = safetensors.LoraAdapter.from_krea2_file(fo)?; false } catch { safetensors.Error { .. } => true }
+    assert bad1
+
+    // Prefix collision after normalization.
+    let coll = build_file(
+        "{\"diffusion_model.first.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]},\"base_model.model.first.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[16,32]},\"diffusion_model.first.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":[4,2],\"data_offsets\":[32,48]}}",
+        Vec.filled(48, 0u8),
+    )
+    let fc = safetensors.parse(coll)?
+    let bad2 = try { let _ = safetensors.LoraAdapter.from_krea2_file(fc)?; false } catch { safetensors.Error { .. } => true }
+    assert bad2
+
+    // Rank mismatch.
+    let rm = build_file(
+        "{\"diffusion_model.first.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]},\"diffusion_model.first.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":[4,3],\"data_offsets\":[16,40]}}",
+        Vec.filled(40, 0u8),
+    )
+    let fr = safetensors.parse(rm)?
+    let bad3 = try { let _ = safetensors.LoraAdapter.from_file(fr)?; false } catch { safetensors.Error { .. } => true }
+    assert bad3
+
+    // Unknown Krea 2 target accepted by generic loader, rejected by Krea 2 loader.
+    let unk = lora_ab_header("diffusion_model.not_a_layer.lora_A.weight", "diffusion_model.not_a_layer.lora_B.weight", 2, 4, 4, "")
+    let fu = safetensors.parse(unk)?
+    assert safetensors.LoraAdapter.from_file(fu)?.len() == 1
+    let bad4 = try { let _ = safetensors.LoraAdapter.from_krea2_file(fu)?; false } catch { safetensors.Error { .. } => true }
+    assert bad4
+}

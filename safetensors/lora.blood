@@ -1,0 +1,489 @@
+//! LoRA adapter loader, key normalizer, and Krea 2 target validator.
+//!
+//! Normalizes ComfyUI (`diffusion_model.*`), fal.ai / PEFT (`base_model.model.*`),
+//! and Diffusers (`transformer.*`) LoRA naming schemes into canonical
+//! `diffusion_model.*` targets and validates `lora_A`/`lora_B` (or
+//! `lora_down`/`lora_up`) pairs before inference.
+
+namespace safetensors
+
+/// A validated pair of low-rank adaptation matrices (`W' = W + (alpha / rank) * B @ A * strength`).
+pub struct LoraPair {
+    /// Canonical normalized target name (for example `diffusion_model.blocks.0.attn.wq`).
+    pub target: str,
+    /// Original tensor key in the file for the down-projection (`lora_A` / `lora_down`).
+    pub a_name: str,
+    /// Original tensor key in the file for the up-projection (`lora_B` / `lora_up`).
+    pub b_name: str,
+    /// Shared LoRA rank (`shape_a[0] == shape_b[1]`, always `> 0`).
+    pub rank: u64,
+    /// Input width (`shape_a[1]`).
+    pub in_features: u64,
+    /// Output width (`shape_b[0]`).
+    pub out_features: u64,
+    /// Scaling numerator read from tensor/metadata, defaulting to `rank`.
+    pub alpha: f32,
+}
+
+/// Effective multiplier `(alpha / rank) * strength`.
+pub fn LoraPair.scale(p: LoraPair, strength: f32) -> f32 {
+    (p.alpha / p.rank.to_f32()) * strength
+}
+
+/// A validated collection of LoRA pairs sorted lexicographically by `target`.
+pub struct LoraAdapter {
+    priv pairs: Vec<LoraPair>,
+}
+
+/// Number of validated `(lora_A, lora_B)` matrix pairs.
+pub fn LoraAdapter.len(a: LoraAdapter) -> u64 {
+    a.pairs.len()
+}
+
+pub fn LoraAdapter.is_empty(a: LoraAdapter) -> bool {
+    a.pairs.is_empty()
+}
+
+/// Canonical normalized target names in lexicographic order.
+pub fn LoraAdapter.targets(a: LoraAdapter) -> Vec<str> {
+    let out = Vec.with_capacity(a.pairs.len())
+    for p in a.pairs {
+        out.push(p.target.clone())
+    }
+    out
+}
+
+pub fn LoraAdapter.contains(a: LoraAdapter, target: str) -> bool {
+    find_lora_pair(a.pairs, target) is .Some(_)
+}
+
+/// Look up a LoRA pair by canonical normalized target name.
+pub fn LoraAdapter.get(a: LoraAdapter, target: str) -> Option<LoraPair> {
+    match find_lora_pair(a.pairs, target) {
+        .Some(i) => {
+            let p = a.pairs[i]
+            .Some(LoraPair {
+                target: p.target.clone(),
+                a_name: p.a_name.clone(),
+                b_name: p.b_name.clone(),
+                rank: p.rank,
+                in_features: p.in_features,
+                out_features: p.out_features,
+                alpha: p.alpha,
+            })
+        },
+        .None => .None,
+    }
+}
+
+/// Return a cloned `LoraPair` by sorted index.
+pub fn LoraAdapter.pair_at(a: LoraAdapter, index: u64) -> LoraPair fails { Error } {
+    if index >= a.pairs.len() {
+        fail Error { message: "LoRA pair index out of bounds" }
+    }
+    let p = a.pairs[index]
+    LoraPair {
+        target: p.target.clone(),
+        a_name: p.a_name.clone(),
+        b_name: p.b_name.clone(),
+        rank: p.rank,
+        in_features: p.in_features,
+        out_features: p.out_features,
+        alpha: p.alpha,
+    }
+}
+
+priv fn find_lora_pair(pairs: [LoraPair], target: str) -> Option<u64> {
+    loop (lo: u64 = 0, hi: u64 = pairs.len()) {
+        if lo >= hi {
+            break .None
+        }
+        let mid = lo + (hi - lo) / 2
+        match pairs[mid].target.cmp(target) {
+            .Less => continue(mid + 1, hi),
+            .Greater => continue(lo, mid),
+            .Equal => break .Some(mid),
+        }
+    }
+}
+
+priv fn strip_known_prefix(stem: str) -> str {
+    let prefixes: [str; 6] = [
+        "base_model.model.diffusion_model.",
+        "base_model.model.transformer.",
+        "model.diffusion_model.",
+        "base_model.model.",
+        "diffusion_model.",
+        "transformer.",
+    ]
+    for p in prefixes {
+        if stem.starts_with(p) {
+            return stem[p.len()..stem.len()].clone()
+        }
+    }
+    stem.clone()
+}
+
+/// Normalize a LoRA stem prefix to `diffusion_model.<rest>`.
+pub fn normalize_lora_target(stem: str) -> str {
+    let body = strip_known_prefix(stem)
+    let out = "diffusion_model."
+    out.push(body)
+    out
+}
+
+priv fn map_krea2_sublayer(sub: str) -> str {
+    match sub {
+        "attn.to_q" => "attn.wq",
+        "attn.to_k" => "attn.wk",
+        "attn.to_v" => "attn.wv",
+        "attn.to_gate" => "attn.gate",
+        "attn.to_out.0" => "attn.wo",
+        "ff.gate" => "mlp.gate",
+        "ff.up" => "mlp.up",
+        "ff.down" => "mlp.down",
+        _ => sub.clone(),
+    }
+}
+
+priv fn remap_indexed_block(body: str, src_prefix: str, dst_prefix: str) -> Option<str> {
+    if !body.starts_with(src_prefix) {
+        return .None
+    }
+    let rest = body[src_prefix.len()..body.len()]
+    let dot = try {
+        rest.find(".")?
+    } catch {
+        NotFound {} => return .None,
+    }
+    let idx = rest[0..dot].clone()
+    let sub = rest[dot + 1..rest.len()].clone()
+    let out = dst_prefix.clone()
+    out.push(idx)
+    out.push(".")
+    out.push(map_krea2_sublayer(sub))
+    .Some(out)
+}
+
+/// Normalize ComfyUI, fal.ai/PEFT, and Diffusers Krea 2 LoRA target stems to
+/// the canonical `diffusion_model.<mmdit_stem>` layout matching `mmdit.py`.
+pub fn normalize_krea2_lora_target(stem: str) -> str {
+    let body = strip_known_prefix(stem)
+    let mapped = match body {
+        "img_in" => "first",
+        "final_layer.linear" => "last.linear",
+        "time_embed.linear_1" => "tmlp.0",
+        "time_embed.linear_2" => "tmlp.2",
+        "time_mod_proj" => "tproj.1",
+        "txt_in.linear_1" => "txtmlp.1",
+        "txt_in.linear_2" => "txtmlp.3",
+        "text_fusion.projector" => "txtfusion.projector",
+        _ => {
+            if remap_indexed_block(body, "transformer_blocks.", "blocks.") is .Some(m) {
+                m
+            } else if remap_indexed_block(body, "blocks.", "blocks.") is .Some(m) {
+                m
+            } else if remap_indexed_block(body, "text_fusion.layerwise_blocks.", "txtfusion.layerwise_blocks.") is .Some(m) {
+                m
+            } else if remap_indexed_block(body, "txtfusion.layerwise_blocks.", "txtfusion.layerwise_blocks.") is .Some(m) {
+                m
+            } else if remap_indexed_block(body, "text_fusion.refiner_blocks.", "txtfusion.refiner_blocks.") is .Some(m) {
+                m
+            } else if remap_indexed_block(body, "txtfusion.refiner_blocks.", "txtfusion.refiner_blocks.") is .Some(m) {
+                m
+            } else {
+                body
+            }
+        },
+    }
+    let out = "diffusion_model."
+    out.push(mapped)
+    out
+}
+
+priv fn parse_bounded_index(s: str, max_exclusive: u64) -> Option<u64> {
+    let n = s.len()
+    if n == 0 || n > 2 {
+        return .None
+    }
+    if n > 1 && s.byte(0) == '0' {
+        return .None
+    }
+    let val = 0u64
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+    }
+    if val < max_exclusive {
+        .Some(val)
+    } else {
+        .None
+    }
+}
+
+priv fn is_known_block_sublayer(sub: str) -> bool {
+    match sub {
+        "attn.wq" | "attn.wk" | "attn.wv" | "attn.gate" | "attn.wo" | "mlp.gate" | "mlp.up" | "mlp.down" => true,
+        _ => false,
+    }
+}
+
+priv fn matches_indexed_krea2_block(body: str, prefix: str, count: u64) -> bool {
+    if !body.starts_with(prefix) {
+        return false
+    }
+    let rest = body[prefix.len()..body.len()]
+    let dot = try {
+        rest.find(".")?
+    } catch {
+        NotFound {} => return false,
+    }
+    let idx = rest[0..dot]
+    let sub = rest[dot + 1..rest.len()]
+    parse_bounded_index(idx, count) is .Some(_) && is_known_block_sublayer(sub)
+}
+
+/// Whether `target` is one of the 264 canonical linear matrices in Krea 2
+/// (`SingleStreamDiT`, 28 main blocks + 2 layerwise + 2 refiner + 8 projections).
+pub fn is_known_krea2_lora_target(target: str) -> bool {
+    let prefix = "diffusion_model."
+    if !target.starts_with(prefix) {
+        return false
+    }
+    let body = target[prefix.len()..target.len()]
+    match body {
+        "first" | "last.linear" | "tmlp.0" | "tmlp.2" | "tproj.1" | "txtfusion.projector" | "txtmlp.1" | "txtmlp.3" => true,
+        _ => {
+            matches_indexed_krea2_block(body, "blocks.", 28)
+                || matches_indexed_krea2_block(body, "txtfusion.layerwise_blocks.", 2)
+                || matches_indexed_krea2_block(body, "txtfusion.refiner_blocks.", 2)
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LoraRole {
+    A,
+    B,
+    Alpha,
+}
+
+priv fn classify_lora_key(name: str) -> Option<(str, LoraRole)> {
+    let a_suffixes: [str; 4] = [".lora_A.weight", ".lora_A", ".lora_down.weight", ".lora_down"]
+    for s in a_suffixes {
+        if name.ends_with(s) {
+            return .Some((name[0..name.len() - s.len()].clone(), LoraRole.A))
+        }
+    }
+    let b_suffixes: [str; 4] = [".lora_B.weight", ".lora_B", ".lora_up.weight", ".lora_up"]
+    for s in b_suffixes {
+        if name.ends_with(s) {
+            return .Some((name[0..name.len() - s.len()].clone(), LoraRole.B))
+        }
+    }
+    let alpha_suffixes: [str; 2] = [".lora_alpha", ".alpha"]
+    for s in alpha_suffixes {
+        if name.ends_with(s) {
+            return .Some((name[0..name.len() - s.len()].clone(), LoraRole.Alpha))
+        }
+    }
+    .None
+}
+
+priv struct PendingLora {
+    target: str,
+    raw_stem: str,
+    a_idx: Option<u64>,
+    b_idx: Option<u64>,
+    alpha_idx: Option<u64>,
+}
+
+priv fn parse_metadata_alpha(metadata: [Meta]) -> Option<f32> {
+    let keys: [str; 3] = ["ss_network_alpha", "lora_alpha", "alpha"]
+    for k in keys {
+        if find_metadata(metadata, k) is .Some(v) {
+            let parsed: Option<f32> = try {
+                .Some(std.num.parse_f32(v.trim())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if parsed is .Some(a) {
+                return .Some(a)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_pending(items: [PendingLora], target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].target == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn build_lora_adapter(
+    data: [u8],
+    data_start: u64,
+    tensors: [Tensor],
+    metadata: [Meta],
+    krea2: bool,
+) -> LoraAdapter fails { Error } {
+    let pending: Vec<PendingLora> = []
+    for ti in 0..tensors.len() {
+        let tname = tensors[ti].name.clone()
+        let (raw_stem, role) = match classify_lora_key(tname) {
+            .Some(pair) => pair,
+            .None => {
+                let msg = "unexpected non-LoRA tensor key: "
+                msg.push(tname)
+                fail Error { message: msg }
+            },
+        }
+        let target = if krea2 {
+            normalize_krea2_lora_target(raw_stem)
+        } else {
+            normalize_lora_target(raw_stem)
+        }
+        if krea2 && !is_known_krea2_lora_target(target) {
+            let msg = "unknown Krea 2 LoRA target: "
+            msg.push(target)
+            fail Error { message: msg }
+        }
+        match find_pending(pending, target) {
+            .Some(pi) => {
+                let entry = pending[pi]
+                let mut_a = entry.a_idx
+                let mut_b = entry.b_idx
+                let mut_alpha = entry.alpha_idx
+                match role {
+                    LoraRole.A => {
+                        if mut_a.is_some() {
+                            let msg = "duplicate LoRA A tensor for target: "
+                            msg.push(target)
+                            fail Error { message: msg }
+                        }
+                        mut_a = .Some(ti)
+                    },
+                    LoraRole.B => {
+                        if mut_b.is_some() {
+                            let msg = "duplicate LoRA B tensor for target: "
+                            msg.push(target)
+                            fail Error { message: msg }
+                        }
+                        mut_b = .Some(ti)
+                    },
+                    LoraRole.Alpha => {
+                        if mut_alpha.is_some() {
+                            let msg = "duplicate LoRA alpha tensor for target: "
+                            msg.push(target)
+                            fail Error { message: msg }
+                        }
+                        mut_alpha = .Some(ti)
+                    },
+                }
+                pending[pi] = PendingLora {
+                    target: entry.target.clone(),
+                    raw_stem: entry.raw_stem.clone(),
+                    a_idx: mut_a,
+                    b_idx: mut_b,
+                    alpha_idx: mut_alpha,
+                }
+            },
+            .None => {
+                let (a_idx, b_idx, alpha_idx): (Option<u64>, Option<u64>, Option<u64>) = match role {
+                    LoraRole.A => (.Some(ti), .None, .None),
+                    LoraRole.B => (.None, .Some(ti), .None),
+                    LoraRole.Alpha => (.None, .None, .Some(ti)),
+                }
+                pending.push(PendingLora {
+                    target,
+                    raw_stem,
+                    a_idx,
+                    b_idx,
+                    alpha_idx,
+                })
+            },
+        }
+    }
+
+    let meta_alpha = parse_metadata_alpha(metadata)
+    let pairs: Vec<LoraPair> = Vec.with_capacity(pending.len())
+    for p in pending {
+        let ai = match p.a_idx {
+            .Some(i) => i,
+            .None => {
+                let msg = "missing lora_A tensor for target: "
+                msg.push(p.target)
+                fail Error { message: msg }
+            },
+        }
+        let bi = match p.b_idx {
+            .Some(i) => i,
+            .None => {
+                let msg = "missing lora_B tensor for target: "
+                msg.push(p.target)
+                fail Error { message: msg }
+            },
+        }
+        let ta = tensors[ai]
+        let tb = tensors[bi]
+        if ta.shape.len() != 2 || tb.shape.len() != 2 {
+            let msg = "LoRA A and B tensors must be 2D for target: "
+            msg.push(p.target)
+            fail Error { message: msg }
+        }
+        let rank_a = ta.shape[0]
+        let in_features = ta.shape[1]
+        let out_features = tb.shape[0]
+        let rank_b = tb.shape[1]
+        if rank_a == 0 || rank_a != rank_b {
+            let msg = "LoRA A/B rank mismatch for target: "
+            msg.push(p.target)
+            fail Error { message: msg }
+        }
+        let alpha = match p.alpha_idx {
+            .Some(idx) => decode_scalar_float(data, data_start, tensors[idx])?,
+            .None => meta_alpha ?? rank_a.to_f32(),
+        }
+        pairs.push(LoraPair {
+            target: p.target.clone(),
+            a_name: ta.name.clone(),
+            b_name: tb.name.clone(),
+            rank: rank_a,
+            in_features,
+            out_features,
+            alpha,
+        })
+    }
+    pairs.sort_by { a, b => a.target.cmp(b.target) }
+    LoraAdapter { pairs }
+}
+
+/// Load and validate a generic LoRA adapter from an in-memory `File`.
+pub fn LoraAdapter.from_file(f: File) -> LoraAdapter fails { Error } {
+    build_lora_adapter(f.data, f.data_start, f.tensors, f.metadata, false)?
+}
+
+/// Load and validate a generic LoRA adapter from a zero-copy `MappedFile`.
+pub fn LoraAdapter.from_mapped(mf: MappedFile) -> LoraAdapter fails { Error } {
+    build_lora_adapter(mf.map.view_of(), mf.data_start, mf.tensors, mf.metadata, false)?
+}
+
+/// Load and validate a Krea 2 LoRA adapter from an in-memory `File`.
+///
+/// Accepts ComfyUI, fal.ai/PEFT, and Diffusers key layouts, normalizes them to
+/// canonical `diffusion_model.*` targets, and rejects unknown or unpaired keys.
+pub fn LoraAdapter.from_krea2_file(f: File) -> LoraAdapter fails { Error } {
+    build_lora_adapter(f.data, f.data_start, f.tensors, f.metadata, true)?
+}
+
+/// Load and validate a Krea 2 LoRA adapter from a zero-copy `MappedFile`.
+pub fn LoraAdapter.from_krea2_mapped(mf: MappedFile) -> LoraAdapter fails { Error } {
+    build_lora_adapter(mf.map.view_of(), mf.data_start, mf.tensors, mf.metadata, true)?
+}
