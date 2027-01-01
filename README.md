@@ -1,11 +1,13 @@
 # blood-safetensors
 
-A small, safe Safetensors reader for Blood 0.0.19. It parses and validates
+A small, safe Safetensors reader for Blood 0.0.30. It parses and validates
 untrusted `.safetensors` bytes using Blood's `std.json` DOM and file I/O, owns
-its file bytes, and exposes little-endian typed accessors plus raw tensor data.
-For large checkpoints, `safetensors.Reader` validates the same header/tensor
-layout through a single regular-file descriptor and streams bounded payload
-chunks instead of holding the full tensor payload in host memory.
+its file bytes (`File`), supports zero-copy read-only memory mapping
+(`MappedFile` backed by `std.ReadMap`), streams bounded payload chunks (`Reader`),
+decodes `F16`/`BF16`/`FP8` tensors (including companion `.scale` /
+`.scale_weight` / `.weight_scale` tensors), and validates LoRA adapters
+(`LoraAdapter`, including Krea 2 key normalization across ComfyUI, fal.ai/PEFT,
+and Diffusers formats).
 
 The repository is a Blood workspace whose only member is the `safetensors`
 library package (`namespace safetensors`). It has no third-party dependencies.
@@ -15,8 +17,10 @@ library package (`namespace safetensors`). It has no third-party dependencies.
 ```
 workspace.blood                      Workspace { members: ["safetensors"] }
 safetensors/package.blood            Package { name: "safetensors" }
-safetensors/safetensors.blood        Library implementation
-safetensors/safetensors_tests.blood  Release tests (valid + malformed inputs)
+safetensors/safetensors.blood        Library implementation (File, MappedFile, Reader, Model, dtypes)
+safetensors/lora.blood               LoRA adapter loader and Krea 2 key normalizer
+safetensors/safetensors_tests.blood  Release tests (valid + malformed inputs + mmap + dtypes)
+safetensors/lora_tests.blood         LoRA normalization and validation tests
 safetensors/fixtures/                Independent reference fixtures
 scripts/gen_fixtures.py              Standard-library Python fixture generator
 Makefile                             check / lint / test / release-test
@@ -95,11 +99,43 @@ provide { std.sys.Host } {
     and infinities bit-for-bit);
   - `f16_bits(name) -> Vec<u16>`, `bf16_bits(name) -> Vec<u16>` (raw 16-bit
     patterns);
+  - `f16s(name) -> Vec<f32>`, `bf16s(name) -> Vec<f32>`,
+    `f8_e4m3s(name) -> Vec<f32>`, `f8_e4m3s_scaled(name, scale) -> Vec<f32>`,
+    `f8_e5m2s(name) -> Vec<f32>`, `f8_e8m0s(name) -> Vec<f32>`,
+    `scale_for(name) -> Option<f32>`, `dequant_f32s(name) -> Vec<f32>`;
   - `bools`, `u8s`, `i8s`, `u16s`, `i16s`, `u32s`, `i32s`, `u64s`, `i64s`;
   - `F8_E4M3`, `F8_E5M2`, and `F8_E8M0` tensors are recognized and exposed via
-    `raw` (and validated for byte length).
+    both `raw` and decoded `f32` helpers.
 - `metadata(key) -> Option<str>`, `metadata_len() -> u64`,
-  `metadata_keys() -> Vec<str>`; metadata is never listed as a tensor.
+  `metadata_keys() -> Vec<str>`, `is_distilled() -> bool`; metadata is never
+  listed as a tensor.
+
+### `MappedFile` (zero-copy `std.ReadMap`)
+
+`MappedFile` is a linear handle wrapping `std.sys.Fs.mmap_ro_fd`. It validates
+the complete header, tensor layout, metadata, and BOOL bytes directly over the
+read-only mapping without copying the payload into a host `Vec<u8>`. It exposes
+the same inspection, metadata, `raw` (zero-copy slice), typed decoder,
+`scale_for`, and `dequant_f32s` methods as `File`, and must be released with
+`MappedFile.close(move mf)`.
+
+### Half-precision, FP8, and LoRA helpers
+
+- Scalar conversions: `f16_to_f32`, `bf16_to_f32`, `f8_e4m3_to_f32` (OCP
+  `e4m3fn`), `f8_e5m2_to_f32`, `f8_e8m0_to_f32`.
+- Slice decoders: `decode_f32_slice`, `decode_f16_slice`, `decode_bf16_slice`,
+  `decode_f8_e4m3_slice`, `decode_f8_e4m3_scaled_slice`,
+  `decode_f8_e5m2_slice`, `decode_f8_e8m0_slice`.
+- `LoraAdapter` (`safetensors/lora.blood`):
+  - `LoraAdapter.from_file`, `LoraAdapter.from_mapped`,
+    `LoraAdapter.from_krea2_file`, `LoraAdapter.from_krea2_mapped`;
+  - `normalize_lora_target`, `normalize_krea2_lora_target` (maps ComfyUI
+    `diffusion_model.*`, fal.ai/PEFT `base_model.model.*`, and Diffusers
+    `transformer.*` keys to canonical `diffusion_model.*` targets),
+    `is_known_krea2_lora_target` (264 canonical Krea 2 linear matrices);
+  - `LoraPair.scale(strength)` computes `(alpha / rank) * strength` using
+    per-tensor `.alpha`/`.lora_alpha`, metadata (`ss_network_alpha`,
+    `lora_alpha`, `alpha`), or `rank` as fallback.
 
 ### `DType`
 

@@ -974,3 +974,209 @@ test "Reader.chunk reports a file truncated after open" {
         assert failed
     }
 }
+
+test "f16, bf16, and fp8 scalar conversions match IEEE and OCP specs" {
+    // F16
+    assert safetensors.f16_to_f32(0x3c00) == 1.0
+    assert safetensors.f16_to_f32(0xbc00) == -1.0
+    assert safetensors.f16_to_f32(0x7c00) == std.f32.INFINITY
+    assert safetensors.f16_to_f32(0xfc00) == -std.f32.INFINITY
+    assert std.f32.to_bits(safetensors.f16_to_f32(0x8000)) == 0x80000000
+    assert std.f32.is_nan(safetensors.f16_to_f32(0x7e00))
+    assert safetensors.f16_to_f32(0x0001) > 0.0
+
+    // BF16
+    assert safetensors.bf16_to_f32(0x3f80) == 1.0
+    assert safetensors.bf16_to_f32(0xbf80) == -1.0
+    assert safetensors.bf16_to_f32(0x7f80) == std.f32.INFINITY
+    assert std.f32.to_bits(safetensors.bf16_to_f32(0x8000)) == 0x80000000
+    assert std.f32.is_nan(safetensors.bf16_to_f32(0x7fc0))
+
+    // F8_E4M3 (OCP e4m3fn: bias 7, no inf, 0x7f/0xff = NaN, max = 448.0, min sub = 2^-9)
+    assert safetensors.f8_e4m3_to_f32(0x00) == 0.0
+    assert std.f32.to_bits(safetensors.f8_e4m3_to_f32(0x80)) == 0x80000000
+    assert safetensors.f8_e4m3_to_f32(0x38) == 1.0
+    assert safetensors.f8_e4m3_to_f32(0xb8) == -1.0
+    assert safetensors.f8_e4m3_to_f32(0x40) == 2.0
+    assert safetensors.f8_e4m3_to_f32(0x01) == 0.001953125
+    assert safetensors.f8_e4m3_to_f32(0x7e) == 448.0
+    assert safetensors.f8_e4m3_to_f32(0xfe) == -448.0
+    assert std.f32.is_nan(safetensors.f8_e4m3_to_f32(0x7f))
+    assert std.f32.is_nan(safetensors.f8_e4m3_to_f32(0xff))
+
+    // F8_E5M2
+    assert safetensors.f8_e5m2_to_f32(0x3c) == 1.0
+    assert safetensors.f8_e5m2_to_f32(0xbc) == -1.0
+    assert safetensors.f8_e5m2_to_f32(0x7c) == std.f32.INFINITY
+    assert std.f32.is_nan(safetensors.f8_e5m2_to_f32(0x7d))
+    assert std.f32.to_bits(safetensors.f8_e5m2_to_f32(0x80)) == 0x80000000
+
+    // F8_E8M0
+    assert safetensors.f8_e8m0_to_f32(0x7f) == 1.0
+    assert safetensors.f8_e8m0_to_f32(0x80) == 2.0
+    assert safetensors.f8_e8m0_to_f32(0x7e) == 0.5
+    assert std.f32.to_bits(safetensors.f8_e8m0_to_f32(0x00)) == 0x00400000
+    assert std.f32.is_nan(safetensors.f8_e8m0_to_f32(0xff))
+}
+
+test "File decodes f16, bf16, fp8, companion scales, and is_distilled" {
+    provide { std.sys.Host } {
+        let path = find_fixture("reference.safetensors")?
+        let f = safetensors.parse_file(path, 1_000_000)?
+        let h = f.f16s("h.f16")?
+        assert h.len() == 4 && h[0] == 1.0 && h[1] == -1.0 && h[2] > 0.0 && h[3] == std.f32.INFINITY
+        let bf = f.bf16s("bf.bf16")?
+        assert bf.len() == 3 && bf[0] == 1.0 && bf[1] == -1.0 && bf[2] > 1e38
+        let e4 = f.f8_e4m3s("fp8.e4m3")?
+        assert e4.len() == 2 && e4[0] == 1.0 && e4[1] == -1.0
+        let e4s = f.f8_e4m3s_scaled("fp8.e4m3", 0.25)?
+        assert e4s.len() == 2 && e4s[0] == 0.25 && e4s[1] == -0.25
+        let e5 = f.f8_e5m2s("fp8.e5m2")?
+        assert e5.len() == 1 && e5[0] == 1.0
+        let e8 = f.f8_e8m0s("fp8.e8m0")?
+        assert e8.len() == 1 && e8[0] == 1.0
+        assert f.scale_for("fp8.e4m3")?.is_none()
+        assert !f.is_distilled()
+    }
+
+    // ComfyUI fp8_scaled layout: <stem>.weight + <stem>.scale_weight
+    let payload: Vec<u8> = []
+    payload.push_byte(0x38)
+    payload.push_byte(0x40)
+    payload.push_u32_le(std.f32.to_bits(0.5))
+    payload.push_byte(0xbc)
+    payload.push_u16_le(0x4000)
+    payload.push_u32_le(std.f32.to_bits(3.0))
+    let header = "{\"__metadata__\":{\"is_distilled\":\"true\"},\"b.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[0,2]},\"b.scale_weight\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[2,6]},\"c.weight\":{\"dtype\":\"F8_E5M2\",\"shape\":[1],\"data_offsets\":[6,7]},\"c.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[7,9]},\"d\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[9,13]}}"
+    let f = safetensors.parse(build_file(header, payload))?
+    assert f.is_distilled()
+    assert f.scale_for("b.weight")? is .Some(sb) && sb == 0.5
+    let bd = f.dequant_f32s("b.weight")?
+    assert bd.len() == 2 && bd[0] == 0.5 && bd[1] == 1.0
+    assert f.scale_for("c.weight")? is .Some(sc) && sc == 2.0
+    let cd = f.dequant_f32s("c.weight")?
+    assert cd.len() == 1 && cd[0] == -2.0
+    let bad_dq = try { let _ = f.dequant_f32s("d")?; false } catch { safetensors.Error { .. } => true }
+    assert bad_dq
+
+    // Non-scalar scale tensor must fail.
+    let bad_sc_hdr = "{\"w\":{\"dtype\":\"F8_E4M3\",\"shape\":[1],\"data_offsets\":[0,1]},\"w.scale\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[1,9]}}"
+    let bad_sc_pay: Vec<u8> = [0x38, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bf = safetensors.parse(build_file(bad_sc_hdr, bad_sc_pay))?
+    let bad_scale = try { let _ = bf.scale_for("w")?; false } catch { safetensors.Error { .. } => true }
+    assert bad_scale
+    let bad_slice = try { let _ = safetensors.decode_f16_slice([0])?; false } catch { safetensors.Error { .. } => true }
+    assert bad_slice
+    let bad_slice2 = try { let _ = safetensors.decode_bf16_slice([0])?; false } catch { safetensors.Error { .. } => true }
+    assert bad_slice2
+    let bad_slice3 = try { let _ = safetensors.decode_f32_slice([0, 1])?; false } catch { safetensors.Error { .. } => true }
+    assert bad_slice3
+}
+
+test "Model decodes companion scale tensor across shards" {
+    let s1 = build_file("{\"w.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[0,2]}}", [0x38, 0x48])
+    let spay: Vec<u8> = []
+    spay.push_u32_le(std.f32.to_bits(0.25))
+    let s2 = build_file("{\"w.scale_weight\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}", spay)
+    let idx = "{\"metadata\":{\"total_size\":6},\"weight_map\":{\"w.weight\":\"s1.safetensors\",\"w.scale_weight\":\"s2.safetensors\"}}"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("idx")?
+        std.sys.write_text("idx/model.safetensors.index.json", idx)?
+        std.sys.Fs.write("idx/s1.safetensors", s1)?
+        std.sys.Fs.write("idx/s2.safetensors", s2)?
+        let m = safetensors.Model.load("idx/model.safetensors.index.json", 4096)?
+        assert m.scale_for("w.weight")? is .Some(s) && s == 0.25
+        let dq = m.dequant_f32s("w.weight")?
+        assert dq.len() == 2 && dq[0] == 0.25 && dq[1] == 1.0
+    }
+}
+
+fn expect_bad_mapped(path: str, cap: u64) needs { std.sys.Fs } {
+    let failed = try {
+        let mf = safetensors.MappedFile.open(path, cap)?
+        safetensors.MappedFile.close(move mf)
+        false
+    } catch {
+        safetensors.Error { .. } => true,
+    }
+    assert failed
+}
+
+test "MappedFile matches parse_file byte-for-byte on reference fixture" {
+    provide { std.sys.Host } {
+        let path = find_fixture("reference.safetensors")?
+        let f = safetensors.parse_file(path, 1_000_000)?
+        let mf = safetensors.MappedFile.open(path, 1_000_000)?
+        defer safetensors.MappedFile.close(move mf)
+        assert mf.len() == f.len() && mf.len() == 19
+        assert !mf.is_empty()
+        assert mf.file_size() == f.file_size()
+        assert mf.metadata_len() == 3
+        assert mf.metadata("unicode") is .Some(v) && v == "café"
+        assert mf.metadata_keys().len() == 3
+        assert !mf.is_distilled()
+        for name in f.names() {
+            assert mf.contains(name)
+            assert mf.dtype(name)? == f.dtype(name)?
+            assert mf.numel(name)? == f.numel(name)?
+            assert mf.byte_len(name)? == f.byte_len(name)?
+            let fo = f.offsets(name)?
+            let mo = mf.offsets(name)?
+            assert fo.0 == mo.0 && fo.1 == mo.1
+            let fs = f.shape(name)?
+            let ms = mf.shape(name)?
+            assert fs.len() == ms.len()
+            for i in 0..fs.len() {
+                assert fs[i] == ms[i]
+            }
+            let fr = f.raw(name)?
+            let mr = mf.raw(name)?
+            assert fr.len() == mr.len()
+            for i in 0..fr.len() {
+                assert fr[i] == mr[i]
+            }
+        }
+        let bf = mf.bf16s("bf.bf16")?
+        assert bf.len() == 3 && bf[0] == 1.0 && bf[1] == -1.0
+        let h = mf.f16s("h.f16")?
+        assert h.len() == 4 && h[0] == 1.0 && h[1] == -1.0
+        let e4 = mf.f8_e4m3s("fp8.e4m3")?
+        assert e4.len() == 2 && e4[0] == 1.0 && e4[1] == -1.0
+        let z = mf.f32s("z.f32")?
+        assert z.len() == 4 && z[0] == 1.0 && z[1] == -2.5 && z[3] == 3.25
+        assert mf.bools("flag.bool")?[0]
+        assert mf.i32s("i.i32")?[2] == 2147483647
+    }
+}
+
+test "MappedFile enforces bounds, regular files, validation, and scales under MemFs" {
+    provide { std.sys.MemFs } {
+        expect_bad_mapped("missing.safetensors", 1024)
+        expect_bad_mapped("missing.safetensors", 7)
+        let bad_bool = build_file(
+            "{\"b\":{\"dtype\":\"BOOL\",\"shape\":[2],\"data_offsets\":[0,2]}}",
+            [0, 2],
+        )
+        std.sys.Fs.write("bad-bool.safetensors", bad_bool)?
+        expect_bad_mapped("bad-bool.safetensors", 1024)
+
+        let payload: Vec<u8> = [0x38, 0x48]
+        payload.push_u32_le(std.f32.to_bits(0.5))
+        let scaled = build_file(
+            "{\"__metadata__\":{\"is_distilled\":\"1\"},\"w.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2],\"data_offsets\":[0,2]},\"w.scale_weight\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[2,6]}}",
+            payload,
+        )
+        let total = scaled.len()
+        std.sys.Fs.write("scaled.safetensors", scaled)?
+        expect_bad_mapped("scaled.safetensors", total - 1)
+        let mf = safetensors.MappedFile.open("scaled.safetensors", total)?
+        defer safetensors.MappedFile.close(move mf)
+        assert mf.is_distilled()
+        assert mf.scale_for("w.weight")? is .Some(s) && s == 0.5
+        let dq = mf.dequant_f32s("w.weight")?
+        assert dq.len() == 2 && dq[0] == 0.5 && dq[1] == 2.0
+
+        std.sys.Fs.create_dir("dir.safetensors")?
+        expect_bad_mapped("dir.safetensors", 1024)
+    }
+}
