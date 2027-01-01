@@ -517,7 +517,7 @@ pub fn File.contains(f: File, name: str) -> bool {
     find_index(f, name) is .Some(_)
 }
 
-priv fn find_tensor(tensors: Vec<Tensor>, name: str) -> Option<u64> {
+priv fn find_tensor(tensors: [Tensor], name: str) -> Option<u64> {
     loop (lo: u64 = 0, hi: u64 = tensors.len()) {
         if lo >= hi {
             break .None
@@ -536,7 +536,7 @@ fn find_index(f: File, name: str) -> Option<u64> {
     find_tensor(f.tensors, name)
 }
 
-priv fn require_tensor_index(tensors: Vec<Tensor>, name: str) -> u64 fails { Error } {
+priv fn require_tensor_index(tensors: [Tensor], name: str) -> u64 fails { Error } {
     match find_tensor(tensors, name) {
         .Some(i) => i,
         .None => fail Error { message: unknown_message(name) },
@@ -594,12 +594,7 @@ pub fn File.raw(f: File, name: str) -> [u8] fails { Error } {
 
 /// Look up a `__metadata__` string. Keys are unique; the empty key is allowed.
 pub fn File.metadata(f: File, key: str) -> Option<str> {
-    for m in f.metadata {
-        if m.key == key {
-            return .Some(m.value.clone())
-        }
-    }
-    .None
+    find_metadata(f.metadata, key)
 }
 
 pub fn File.metadata_len(f: File) -> u64 {
@@ -608,33 +603,237 @@ pub fn File.metadata_len(f: File) -> u64 {
 
 /// Metadata keys in lexicographic order.
 pub fn File.metadata_keys(f: File) -> Vec<str> {
-    let out = Vec.with_capacity(f.metadata.len())
-    for m in f.metadata {
+    metadata_keys_of(f.metadata)
+}
+
+/// Whether `__metadata__` marks this checkpoint as distilled (`"true"` or `"1"`).
+pub fn File.is_distilled(f: File) -> bool {
+    metadata_is_distilled(f.metadata)
+}
+
+priv fn find_metadata(metadata: [Meta], key: str) -> Option<str> {
+    for m in metadata {
+        if m.key == key {
+            return .Some(m.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn metadata_keys_of(metadata: [Meta]) -> Vec<str> {
+    let out = Vec.with_capacity(metadata.len())
+    for m in metadata {
         out.push(m.key.clone())
     }
     out
 }
 
-fn require_dtype(f: File, name: str, want: DType) -> u64 fails { Error } {
-    let i = require_index(f, name)?
-    let t = f.tensors[i]
+priv fn metadata_is_distilled(metadata: [Meta]) -> bool {
+    match find_metadata(metadata, "is_distilled") {
+        .Some(v) => v == "true" || v == "1",
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Half-precision and FP8 conversions & slice decoders
+// ---------------------------------------------------------------------------
+
+/// Convert an IEEE-754 binary16 bit pattern to `f32`.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+/// Convert a bfloat16 bit pattern to `f32`.
+@overflow(wrap)
+pub fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16)
+}
+
+/// Convert an OCP `float8_e4m3fn` byte (`F8_E4M3`) to `f32`.
+///
+/// Bias is 7 with no infinities: `0x7f` and `0xff` decode to `NaN`, while
+/// `-0.0`, subnormals, and finite values up to `±448.0` are preserved.
+@overflow(wrap)
+pub fn f8_e4m3_to_f32(byte: u8) -> f32 {
+    let mag = (byte & 0x7f).to_u32()
+    if mag == 0x7f {
+        return std.f32.NAN
+    }
+    let sign = (byte.to_u32() & 0x80) << 24
+    std.f32.from_bits((mag << 20) | sign) * std.f32.from_bits(0x7b800000)
+}
+
+/// Convert an IEEE/OCP `float8_e5m2` byte (`F8_E5M2`) to `f32`.
+@overflow(wrap)
+pub fn f8_e5m2_to_f32(byte: u8) -> f32 {
+    std.f16.from_bits(byte.to_u16() << 8).to_f32()
+}
+
+/// Convert an MX `float8_e8m0` scale byte (`F8_E8M0`) to `f32`.
+@overflow(wrap)
+pub fn f8_e8m0_to_f32(byte: u8) -> f32 {
+    if byte == 0xff {
+        std.f32.NAN
+    } else if byte == 0x00 {
+        std.f32.from_bits(0x00400000)
+    } else {
+        std.f32.from_bits(byte.to_u32() << 23)
+    }
+}
+
+/// Decode little-endian `F32` bytes into `f32` values.
+pub fn decode_f32_slice(raw: [u8]) -> Vec<f32> fails { Error } {
+    if raw.len() % 4 != 0 {
+        fail Error { message: "F32 byte slice length must be a multiple of 4" }
+    }
+    let count = raw.len() / 4
+    let r = std.bytes.Reader.new(raw)
+    let out = Vec.with_capacity(count)
+    for _ in 0..count {
+        match r.u32_le() {
+            .Some(bits) => out.push(std.f32.from_bits(bits)),
+            .None => fail Error { message: "truncated tensor data" },
+        }
+    }
+    out
+}
+
+/// Decode little-endian `F16` bytes into `f32` values.
+pub fn decode_f16_slice(raw: [u8]) -> Vec<f32> fails { Error } {
+    if raw.len() % 2 != 0 {
+        fail Error { message: "F16 byte slice length must be a multiple of 2" }
+    }
+    let count = raw.len() / 2
+    let r = std.bytes.Reader.new(raw)
+    let out = Vec.with_capacity(count)
+    for _ in 0..count {
+        match r.u16_le() {
+            .Some(bits) => out.push(f16_to_f32(bits)),
+            .None => fail Error { message: "truncated tensor data" },
+        }
+    }
+    out
+}
+
+/// Decode little-endian `BF16` bytes into `f32` values.
+pub fn decode_bf16_slice(raw: [u8]) -> Vec<f32> fails { Error } {
+    if raw.len() % 2 != 0 {
+        fail Error { message: "BF16 byte slice length must be a multiple of 2" }
+    }
+    let count = raw.len() / 2
+    let r = std.bytes.Reader.new(raw)
+    let out = Vec.with_capacity(count)
+    for _ in 0..count {
+        match r.u16_le() {
+            .Some(bits) => out.push(bf16_to_f32(bits)),
+            .None => fail Error { message: "truncated tensor data" },
+        }
+    }
+    out
+}
+
+/// Decode `F8_E4M3` bytes into unscaled `f32` values.
+pub fn decode_f8_e4m3_slice(raw: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(f8_e4m3_to_f32(b))
+    }
+    out
+}
+
+/// Decode `F8_E4M3` bytes into `f32` values multiplied by `scale`.
+pub fn decode_f8_e4m3_scaled_slice(raw: [u8], scale: f32) -> Vec<f32> {
+    let out = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(f8_e4m3_to_f32(b) * scale)
+    }
+    out
+}
+
+/// Decode `F8_E5M2` bytes into unscaled `f32` values.
+pub fn decode_f8_e5m2_slice(raw: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(f8_e5m2_to_f32(b))
+    }
+    out
+}
+
+/// Decode `F8_E8M0` bytes into `f32` scale values.
+pub fn decode_f8_e8m0_slice(raw: [u8]) -> Vec<f32> {
+    let out = Vec.with_capacity(raw.len())
+    for b in raw {
+        out.push(f8_e8m0_to_f32(b))
+    }
+    out
+}
+
+priv fn scale_candidates(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let direct = name.clone()
+    direct.push(".scale")
+    out.push(direct)
+    if name.ends_with(".weight") {
+        let stem = name[0..name.len() - 7]
+        let sw = stem.clone()
+        sw.push(".scale_weight")
+        out.push(sw)
+        let ws = stem.clone()
+        ws.push(".weight_scale")
+        out.push(ws)
+        let sc = stem.clone()
+        sc.push(".scale")
+        out.push(sc)
+    }
+    out
+}
+
+priv fn decode_scalar_float(data: [u8], data_start: u64, t: Tensor) -> f32 fails { Error } {
+    if t.numel != 1 {
+        let msg = "scale tensor "
+        msg.push(t.name)
+        msg.push(" must contain exactly 1 element")
+        fail Error { message: msg }
+    }
+    let from = data_start + t.start
+    let to = data_start + t.end
+    let raw = data[from..to]
+    match t.dtype {
+        DType.F32 => decode_f32_slice(raw)?[0],
+        DType.BF16 => decode_bf16_slice(raw)?[0],
+        DType.F16 => decode_f16_slice(raw)?[0],
+        _ => {
+            let msg = "scale tensor "
+            msg.push(t.name)
+            msg.push(" must have dtype F32, BF16, or F16")
+            fail Error { message: msg }
+        },
+    }
+}
+
+priv fn scale_for_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Option<f32> fails { Error } {
+    for cand in scale_candidates(name) {
+        if find_tensor(tensors, cand) is .Some(i) {
+            return .Some(decode_scalar_float(data, data_start, tensors[i])?)
+        }
+    }
+    .None
+}
+
+priv fn require_dtype_in(tensors: [Tensor], name: str, want: DType) -> u64 fails { Error } {
+    let i = require_tensor_index(tensors, name)?
+    let t = tensors[i]
     if t.dtype != want {
         fail Error { message: wrong_dtype_message(name, want.name()) }
     }
     i
 }
 
-fn tensor_slice(f: File, t: Tensor) -> [u8] {
-    let from = f.data_start + t.start
-    let to = f.data_start + t.end
-    f.data[from..to]
-}
-
-/// Read a `BOOL` tensor as booleans (bytes were validated as 0 or 1 at parse).
-pub fn File.bools(f: File, name: str) -> Vec<bool> fails { Error } {
-    let ti = require_dtype(f, name, DType.Bool)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_bools_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<bool> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.Bool)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let out = Vec.with_capacity(t.numel)
     for b in raw {
         out.push(b != 0)
@@ -642,11 +841,10 @@ pub fn File.bools(f: File, name: str) -> Vec<bool> fails { Error } {
     out
 }
 
-/// Read a `U8` tensor.
-pub fn File.u8s(f: File, name: str) -> Vec<u8> fails { Error } {
-    let ti = require_dtype(f, name, DType.U8)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_u8s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u8> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.U8)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let out = Vec.with_capacity(t.numel)
     for b in raw {
         out.push(b)
@@ -654,11 +852,10 @@ pub fn File.u8s(f: File, name: str) -> Vec<u8> fails { Error } {
     out
 }
 
-/// Read an `I8` tensor.
-pub fn File.i8s(f: File, name: str) -> Vec<i8> fails { Error } {
-    let ti = require_dtype(f, name, DType.I8)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_i8s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<i8> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.I8)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let out = Vec.with_capacity(t.numel)
     for b in raw {
         out.push(b.to_i8())
@@ -666,11 +863,10 @@ pub fn File.i8s(f: File, name: str) -> Vec<i8> fails { Error } {
     out
 }
 
-/// Read a `U16` tensor as little-endian u16 values.
-pub fn File.u16s(f: File, name: str) -> Vec<u16> fails { Error } {
-    let ti = require_dtype(f, name, DType.U16)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_u16s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u16> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.U16)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -682,11 +878,10 @@ pub fn File.u16s(f: File, name: str) -> Vec<u16> fails { Error } {
     out
 }
 
-/// Read an `I16` tensor as little-endian i16 values.
-pub fn File.i16s(f: File, name: str) -> Vec<i16> fails { Error } {
-    let ti = require_dtype(f, name, DType.I16)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_i16s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<i16> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.I16)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -698,11 +893,10 @@ pub fn File.i16s(f: File, name: str) -> Vec<i16> fails { Error } {
     out
 }
 
-/// Read an `F16` tensor as raw little-endian 16-bit bit patterns.
-pub fn File.f16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
-    let ti = require_dtype(f, name, DType.F16)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_f16_bits_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u16> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F16)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -714,11 +908,10 @@ pub fn File.f16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
     out
 }
 
-/// Read a `BF16` tensor as raw little-endian 16-bit bit patterns.
-pub fn File.bf16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
-    let ti = require_dtype(f, name, DType.BF16)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_bf16_bits_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u16> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.BF16)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -730,11 +923,10 @@ pub fn File.bf16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
     out
 }
 
-/// Read a `U32` tensor as little-endian u32 values.
-pub fn File.u32s(f: File, name: str) -> Vec<u32> fails { Error } {
-    let ti = require_dtype(f, name, DType.U32)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_u32s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.U32)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -746,11 +938,10 @@ pub fn File.u32s(f: File, name: str) -> Vec<u32> fails { Error } {
     out
 }
 
-/// Read an `I32` tensor as little-endian i32 values.
-pub fn File.i32s(f: File, name: str) -> Vec<i32> fails { Error } {
-    let ti = require_dtype(f, name, DType.I32)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_i32s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<i32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.I32)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -762,29 +953,81 @@ pub fn File.i32s(f: File, name: str) -> Vec<i32> fails { Error } {
     out
 }
 
-/// Read an `F32` tensor as little-endian IEEE-754 single-precision floats.
-///
-/// Bit patterns, including NaNs, infinities and signed zeros, are preserved.
-pub fn File.f32s(f: File, name: str) -> Vec<f32> fails { Error } {
-    let ti = require_dtype(f, name, DType.F32)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
-    let r = std.bytes.Reader.new(raw)
-    let out = Vec.with_capacity(t.numel)
-    for _ in 0..t.numel {
-        match r.u32_le() {
-            .Some(bits) => out.push(std.f32.from_bits(bits)),
-            .None => fail Error { message: "truncated tensor data" },
-        }
-    }
-    out
+priv fn decode_f32s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F32)?
+    let t = tensors[ti]
+    decode_f32_slice(data[data_start + t.start..data_start + t.end])?
 }
 
-/// Read an `F64` tensor as little-endian IEEE-754 double-precision floats.
-pub fn File.f64s(f: File, name: str) -> Vec<f64> fails { Error } {
-    let ti = require_dtype(f, name, DType.F64)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_f16s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F16)?
+    let t = tensors[ti]
+    decode_f16_slice(data[data_start + t.start..data_start + t.end])?
+}
+
+priv fn decode_bf16s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.BF16)?
+    let t = tensors[ti]
+    decode_bf16_slice(data[data_start + t.start..data_start + t.end])?
+}
+
+priv fn decode_f8_e4m3s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F8E4M3)?
+    let t = tensors[ti]
+    decode_f8_e4m3_slice(data[data_start + t.start..data_start + t.end])
+}
+
+priv fn decode_f8_e4m3s_scaled_in(data: [u8], data_start: u64, tensors: [Tensor], name: str, scale: f32) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F8E4M3)?
+    let t = tensors[ti]
+    decode_f8_e4m3_scaled_slice(data[data_start + t.start..data_start + t.end], scale)
+}
+
+priv fn decode_f8_e5m2s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F8E5M2)?
+    let t = tensors[ti]
+    decode_f8_e5m2_slice(data[data_start + t.start..data_start + t.end])
+}
+
+priv fn decode_f8_e8m0s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F8E8M0)?
+    let t = tensors[ti]
+    decode_f8_e8m0_slice(data[data_start + t.start..data_start + t.end])
+}
+
+priv fn dequant_f32s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f32> fails { Error } {
+    let ti = require_tensor_index(tensors, name)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
+    match t.dtype {
+        DType.F32 => decode_f32_slice(raw)?,
+        DType.F16 => decode_f16_slice(raw)?,
+        DType.BF16 => decode_bf16_slice(raw)?,
+        DType.F8E4M3 => {
+            let scale = scale_for_in(data, data_start, tensors, name)? ?? 1.0f32
+            decode_f8_e4m3_scaled_slice(raw, scale)
+        },
+        DType.F8E5M2 => {
+            let scale = scale_for_in(data, data_start, tensors, name)? ?? 1.0f32
+            let out = Vec.with_capacity(raw.len())
+            for b in raw {
+                out.push(f8_e5m2_to_f32(b) * scale)
+            }
+            out
+        },
+        _ => {
+            let msg = "tensor "
+            msg.push(name)
+            msg.push(" is not a floating-point tensor")
+            fail Error { message: msg }
+        },
+    }
+}
+
+priv fn decode_f64s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<f64> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.F64)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -796,11 +1039,10 @@ pub fn File.f64s(f: File, name: str) -> Vec<f64> fails { Error } {
     out
 }
 
-/// Read a `U64` tensor as little-endian u64 values.
-pub fn File.u64s(f: File, name: str) -> Vec<u64> fails { Error } {
-    let ti = require_dtype(f, name, DType.U64)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_u64s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<u64> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.U64)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -812,11 +1054,10 @@ pub fn File.u64s(f: File, name: str) -> Vec<u64> fails { Error } {
     out
 }
 
-/// Read an `I64` tensor as little-endian i64 values.
-pub fn File.i64s(f: File, name: str) -> Vec<i64> fails { Error } {
-    let ti = require_dtype(f, name, DType.I64)?
-    let t = f.tensors[ti]
-    let raw = tensor_slice(f, t)
+priv fn decode_i64s_in(data: [u8], data_start: u64, tensors: [Tensor], name: str) -> Vec<i64> fails { Error } {
+    let ti = require_dtype_in(tensors, name, DType.I64)?
+    let t = tensors[ti]
+    let raw = data[data_start + t.start..data_start + t.end]
     let r = std.bytes.Reader.new(raw)
     let out = Vec.with_capacity(t.numel)
     for _ in 0..t.numel {
@@ -826,6 +1067,118 @@ pub fn File.i64s(f: File, name: str) -> Vec<i64> fails { Error } {
         }
     }
     out
+}
+
+/// Read a `BOOL` tensor as booleans (bytes were validated as 0 or 1 at parse).
+pub fn File.bools(f: File, name: str) -> Vec<bool> fails { Error } {
+    decode_bools_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `U8` tensor.
+pub fn File.u8s(f: File, name: str) -> Vec<u8> fails { Error } {
+    decode_u8s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `I8` tensor.
+pub fn File.i8s(f: File, name: str) -> Vec<i8> fails { Error } {
+    decode_i8s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `U16` tensor as little-endian u16 values.
+pub fn File.u16s(f: File, name: str) -> Vec<u16> fails { Error } {
+    decode_u16s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `I16` tensor as little-endian i16 values.
+pub fn File.i16s(f: File, name: str) -> Vec<i16> fails { Error } {
+    decode_i16s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F16` tensor as raw little-endian 16-bit bit patterns.
+pub fn File.f16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
+    decode_f16_bits_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `BF16` tensor as raw little-endian 16-bit bit patterns.
+pub fn File.bf16_bits(f: File, name: str) -> Vec<u16> fails { Error } {
+    decode_bf16_bits_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F16` tensor decoded to `f32`.
+pub fn File.f16s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_f16s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `BF16` tensor decoded to `f32`.
+pub fn File.bf16s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_bf16s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F8_E4M3` tensor decoded to unscaled `f32`.
+pub fn File.f8_e4m3s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e4m3s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F8_E4M3` tensor decoded to `f32`, multiplied by `scale`.
+pub fn File.f8_e4m3s_scaled(f: File, name: str, scale: f32) -> Vec<f32> fails { Error } {
+    decode_f8_e4m3s_scaled_in(f.data, f.data_start, f.tensors, name, scale)?
+}
+
+/// Read an `F8_E5M2` tensor decoded to unscaled `f32`.
+pub fn File.f8_e5m2s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e5m2s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F8_E8M0` tensor decoded to `f32` scale values.
+pub fn File.f8_e8m0s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e8m0s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Look up the companion scalar scale tensor for `name`, if present.
+///
+/// Checks `<name>.scale`, and when `name` ends with `.weight`, also checks
+/// `<stem>.scale_weight` (ComfyUI `fp8_scaled`), `<stem>.weight_scale`, and
+/// `<stem>.scale`.
+pub fn File.scale_for(f: File, name: str) -> Option<f32> fails { Error } {
+    scale_for_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Decode any floating-point tensor (`F32`, `F16`, `BF16`, `F8_E4M3`, `F8_E5M2`)
+/// to `f32`, applying the companion scale tensor automatically for FP8 dtypes.
+pub fn File.dequant_f32s(f: File, name: str) -> Vec<f32> fails { Error } {
+    dequant_f32s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `U32` tensor as little-endian u32 values.
+pub fn File.u32s(f: File, name: str) -> Vec<u32> fails { Error } {
+    decode_u32s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `I32` tensor as little-endian i32 values.
+pub fn File.i32s(f: File, name: str) -> Vec<i32> fails { Error } {
+    decode_i32s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F32` tensor as little-endian IEEE-754 single-precision floats.
+///
+/// Bit patterns, including NaNs, infinities and signed zeros, are preserved.
+pub fn File.f32s(f: File, name: str) -> Vec<f32> fails { Error } {
+    decode_f32s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `F64` tensor as little-endian IEEE-754 double-precision floats.
+pub fn File.f64s(f: File, name: str) -> Vec<f64> fails { Error } {
+    decode_f64s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read a `U64` tensor as little-endian u64 values.
+pub fn File.u64s(f: File, name: str) -> Vec<u64> fails { Error } {
+    decode_u64s_in(f.data, f.data_start, f.tensors, name)?
+}
+
+/// Read an `I64` tensor as little-endian i64 values.
+pub fn File.i64s(f: File, name: str) -> Vec<i64> fails { Error } {
+    decode_i64s_in(f.data, f.data_start, f.tensors, name)?
 }
 
 /// Byte length of the complete file (8-byte prefix + header + data).
@@ -1093,12 +1446,7 @@ pub fn Reader.offsets(r: Reader, name: str) -> (u64, u64) fails { Error } {
 
 /// Look up a `__metadata__` string. Keys are unique; the empty key is allowed.
 pub fn Reader.metadata(r: Reader, key: str) -> Option<str> {
-    for m in r.metadata {
-        if m.key == key {
-            return .Some(m.value.clone())
-        }
-    }
-    .None
+    find_metadata(r.metadata, key)
 }
 
 pub fn Reader.metadata_len(r: Reader) -> u64 {
@@ -1107,11 +1455,12 @@ pub fn Reader.metadata_len(r: Reader) -> u64 {
 
 /// Metadata keys in lexicographic order.
 pub fn Reader.metadata_keys(r: Reader) -> Vec<str> {
-    let out = Vec.with_capacity(r.metadata.len())
-    for m in r.metadata {
-        out.push(m.key.clone())
-    }
-    out
+    metadata_keys_of(r.metadata)
+}
+
+/// Whether `__metadata__` marks this checkpoint as distilled (`"true"` or `"1"`).
+pub fn Reader.is_distilled(r: Reader) -> bool {
+    metadata_is_distilled(r.metadata)
 }
 
 /// Read the next bounded chunk of `name` starting at tensor-relative `offset`.
@@ -1674,6 +2023,81 @@ pub fn Model.f16_bits(m: Model, name: str) -> Vec<u16> fails { Error } {
 pub fn Model.bf16_bits(m: Model, name: str) -> Vec<u16> fails { Error } {
     let si = model_shard(m, name)?
     m.shards[si].file.bf16_bits(name)?
+}
+
+pub fn Model.f16s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.f16s(name)?
+}
+
+pub fn Model.bf16s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.bf16s(name)?
+}
+
+pub fn Model.f8_e4m3s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.f8_e4m3s(name)?
+}
+
+pub fn Model.f8_e4m3s_scaled(m: Model, name: str, scale: f32) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.f8_e4m3s_scaled(name, scale)?
+}
+
+pub fn Model.f8_e5m2s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.f8_e5m2s(name)?
+}
+
+pub fn Model.f8_e8m0s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    m.shards[si].file.f8_e8m0s(name)?
+}
+
+/// Look up the companion scalar scale tensor for `name` across all shards.
+pub fn Model.scale_for(m: Model, name: str) -> Option<f32> fails { Error } {
+    for cand in scale_candidates(name) {
+        if find_model_entry(m.entries, cand) is .Some(ei) {
+            let si = m.entries[ei].shard
+            let f = m.shards[si].file
+            let ti = require_index(f, cand)?
+            return .Some(decode_scalar_float(f.data, f.data_start, f.tensors[ti])?)
+        }
+    }
+    .None
+}
+
+/// Decode any floating-point tensor across shards to `f32`, applying any
+/// companion scale tensor (even if stored in another shard) for FP8 dtypes.
+pub fn Model.dequant_f32s(m: Model, name: str) -> Vec<f32> fails { Error } {
+    let si = model_shard(m, name)?
+    let f = m.shards[si].file
+    let dt = f.dtype(name)?
+    match dt {
+        DType.F32 => f.f32s(name)?,
+        DType.F16 => f.f16s(name)?,
+        DType.BF16 => f.bf16s(name)?,
+        DType.F8E4M3 => {
+            let scale = m.scale_for(name)? ?? 1.0f32
+            f.f8_e4m3s_scaled(name, scale)?
+        },
+        DType.F8E5M2 => {
+            let scale = m.scale_for(name)? ?? 1.0f32
+            let vals = f.f8_e5m2s(name)?
+            let out = Vec.with_capacity(vals.len())
+            for v in vals {
+                out.push(v * scale)
+            }
+            out
+        },
+        _ => {
+            let msg = "tensor "
+            msg.push(name)
+            msg.push(" is not a floating-point tensor")
+            fail Error { message: msg }
+        },
+    }
 }
 
 pub fn Model.u32s(m: Model, name: str) -> Vec<u32> fails { Error } {
