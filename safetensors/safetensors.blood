@@ -1205,6 +1205,290 @@ pub fn parse_file(path: str, max_bytes: u64) -> File needs { std.sys.Fs } fails 
     parse_owned(std.bytes.Bytes.into_vec(move bytes))?
 }
 
+priv fn close_map_quiet(move map: std.ReadMap) {
+    let _ok: bool = try {
+        std.ReadMap.close(move map)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn validate_mapped_bytes(data: [u8]) -> (u64, Header) fails { Error } {
+    if data.len() < 8 {
+        fail Error { message: "file too short: missing 8-byte header length" }
+    }
+    let header_len = read_u64_le(data, 0)
+    if header_len > MAX_HEADER_BYTES {
+        fail Error { message: "header length exceeds the 100 MB safety limit" }
+    }
+    let available = data.len() - 8
+    if header_len > available {
+        fail Error { message: "header length exceeds the file size" }
+    }
+    let header_end = 8 + header_len
+    let header = data[8..header_end]
+    let parsed = parse_header(header, data.len() - header_end)?
+    validate_bool_slice(data, header_end, parsed.tensors)?
+    (header_end, parsed)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy read-only memory-mapped file
+// ---------------------------------------------------------------------------
+
+/// A validated Safetensors file backed by a read-only `std.ReadMap`.
+///
+/// Unlike `File`, `MappedFile.open` maps the file directly through
+/// `std.sys.Fs.mmap_ro_fd` without copying the tensor payload into a host
+/// `Vec<u8>`. Pages are faulted in lazily by the OS when tensors are accessed
+/// or decoded. On virtual filesystems (`MemFs`/`SimFs`), `mmap_ro_fd` returns
+/// a point-in-time snapshot so tests run identically.
+///
+/// The handle owns a linear mapping and must be released with
+/// `MappedFile.close(move mf)`.
+pub linear struct MappedFile {
+    priv map: std.ReadMap,
+    priv file_size: u64,
+    priv data_start: u64,
+    priv tensors: Vec<Tensor>,
+    priv metadata: Vec<Meta>,
+}
+
+/// Open, memory-map, and fully validate `path` without copying its payload.
+pub fn MappedFile.open(path: str, max_bytes: u64) -> MappedFile needs { std.sys.Fs } fails { Error } {
+    if max_bytes < 8 {
+        fail Error { message: "max_bytes must be at least 8" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    } catch {
+        std.sys.IoError { .. } => fail Error { message: read_error_message() },
+    }
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message: read_error_message() }
+        },
+    }
+    if st.kind != std.sys.FileKind.File || st.len > max_bytes {
+        std.sys.Fs.close_quiet(move fd)
+        fail Error { message: read_error_message() }
+    }
+    let map = try {
+        std.sys.Fs.mmap_ro_fd(fd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Error { message: read_error_message() }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let file_size = map.len()
+    if file_size > max_bytes {
+        close_map_quiet(move map)
+        fail Error { message: read_error_message() }
+    }
+    let (data_start, parsed) = try {
+        validate_mapped_bytes(map.view_of())?
+    } catch {
+        Error { message } => {
+            close_map_quiet(move map)
+            fail Error { message }
+        },
+    }
+    MappedFile {
+        map,
+        file_size,
+        data_start,
+        tensors: parsed.tensors,
+        metadata: parsed.metadata,
+    }
+}
+
+/// Release the underlying memory mapping (close errors are ignored).
+pub fn MappedFile.close(move mf: MappedFile) {
+    let MappedFile { map, .. } = move mf
+    close_map_quiet(move map)
+}
+
+/// Number of tensors (excluding `__metadata__`).
+pub fn MappedFile.len(mf: MappedFile) -> u64 {
+    mf.tensors.len()
+}
+
+pub fn MappedFile.is_empty(mf: MappedFile) -> bool {
+    mf.tensors.is_empty()
+}
+
+/// Tensor names in lexicographic order.
+pub fn MappedFile.names(mf: MappedFile) -> Vec<str> {
+    let out = Vec.with_capacity(mf.tensors.len())
+    for t in mf.tensors {
+        out.push(t.name.clone())
+    }
+    out
+}
+
+pub fn MappedFile.contains(mf: MappedFile, name: str) -> bool {
+    find_tensor(mf.tensors, name) is .Some(_)
+}
+
+/// Complete file size validated at open time.
+pub fn MappedFile.file_size(mf: MappedFile) -> u64 {
+    mf.file_size
+}
+
+/// Tensor dtype.
+pub fn MappedFile.dtype(mf: MappedFile, name: str) -> DType fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    mf.tensors[i].dtype
+}
+
+/// Tensor shape; `[]` for a scalar.
+pub fn MappedFile.shape(mf: MappedFile, name: str) -> Vec<u64> fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    let t = mf.tensors[i]
+    let out = Vec.with_capacity(t.shape.len())
+    for d in t.shape {
+        out.push(d)
+    }
+    out
+}
+
+/// Number of elements (the product of the shape dimensions).
+pub fn MappedFile.numel(mf: MappedFile, name: str) -> u64 fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    mf.tensors[i].numel
+}
+
+/// Byte length of the tensor payload.
+pub fn MappedFile.byte_len(mf: MappedFile, name: str) -> u64 fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    mf.tensors[i].end - mf.tensors[i].start
+}
+
+/// Tensor byte offsets relative to the start of the data section.
+pub fn MappedFile.offsets(mf: MappedFile, name: str) -> (u64, u64) fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    let t = mf.tensors[i]
+    (t.start, t.end)
+}
+
+/// Zero-copy raw tensor bytes borrowed from the memory mapping.
+pub fn MappedFile.raw(mf: MappedFile, name: str) -> [u8] fails { Error } {
+    let i = require_tensor_index(mf.tensors, name)?
+    let t = mf.tensors[i]
+    let from = mf.data_start + t.start
+    let to = mf.data_start + t.end
+    mf.map.view_of()[from..to]
+}
+
+/// Look up a `__metadata__` string. Keys are unique; the empty key is allowed.
+pub fn MappedFile.metadata(mf: MappedFile, key: str) -> Option<str> {
+    find_metadata(mf.metadata, key)
+}
+
+pub fn MappedFile.metadata_len(mf: MappedFile) -> u64 {
+    mf.metadata.len()
+}
+
+/// Metadata keys in lexicographic order.
+pub fn MappedFile.metadata_keys(mf: MappedFile) -> Vec<str> {
+    metadata_keys_of(mf.metadata)
+}
+
+/// Whether `__metadata__` marks this checkpoint as distilled (`"true"` or `"1"`).
+pub fn MappedFile.is_distilled(mf: MappedFile) -> bool {
+    metadata_is_distilled(mf.metadata)
+}
+
+pub fn MappedFile.bools(mf: MappedFile, name: str) -> Vec<bool> fails { Error } {
+    decode_bools_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.u8s(mf: MappedFile, name: str) -> Vec<u8> fails { Error } {
+    decode_u8s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.i8s(mf: MappedFile, name: str) -> Vec<i8> fails { Error } {
+    decode_i8s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.u16s(mf: MappedFile, name: str) -> Vec<u16> fails { Error } {
+    decode_u16s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.i16s(mf: MappedFile, name: str) -> Vec<i16> fails { Error } {
+    decode_i16s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f16_bits(mf: MappedFile, name: str) -> Vec<u16> fails { Error } {
+    decode_f16_bits_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.bf16_bits(mf: MappedFile, name: str) -> Vec<u16> fails { Error } {
+    decode_bf16_bits_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f16s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_f16s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.bf16s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_bf16s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f8_e4m3s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e4m3s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f8_e4m3s_scaled(mf: MappedFile, name: str, scale: f32) -> Vec<f32> fails { Error } {
+    decode_f8_e4m3s_scaled_in(mf.map.view_of(), mf.data_start, mf.tensors, name, scale)?
+}
+
+pub fn MappedFile.f8_e5m2s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e5m2s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f8_e8m0s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_f8_e8m0s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.scale_for(mf: MappedFile, name: str) -> Option<f32> fails { Error } {
+    scale_for_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.dequant_f32s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    dequant_f32s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.u32s(mf: MappedFile, name: str) -> Vec<u32> fails { Error } {
+    decode_u32s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.i32s(mf: MappedFile, name: str) -> Vec<i32> fails { Error } {
+    decode_i32s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f32s(mf: MappedFile, name: str) -> Vec<f32> fails { Error } {
+    decode_f32s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.f64s(mf: MappedFile, name: str) -> Vec<f64> fails { Error } {
+    decode_f64s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.u64s(mf: MappedFile, name: str) -> Vec<u64> fails { Error } {
+    decode_u64s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
+pub fn MappedFile.i64s(mf: MappedFile, name: str) -> Vec<i64> fails { Error } {
+    decode_i64s_in(mf.map.view_of(), mf.data_start, mf.tensors, name)?
+}
+
 // ---------------------------------------------------------------------------
 // Bounded streaming file reader
 // ---------------------------------------------------------------------------
